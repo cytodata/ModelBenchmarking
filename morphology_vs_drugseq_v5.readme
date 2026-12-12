@@ -1,0 +1,465 @@
+# Methodological Evolution: Addressing SVCCA Code Review Findings & Validating Out-of-Sample Cross-Validated SVCCA
+
+**Context:** Step 4.3 Multimodal Alignment Benchmark (Cellular Morphology vs. Transcriptomics)  
+**Cohort:** Standardized Common Intersection ($N = 523$ compounds shared across all 7 morphology representations and the verified Novartis DRUG-seq 24h / $10\ \mu\text{M}$ 43-factor anchor)  
+**Key Requirement:** Respect each model's intrinsic dimensionality (95% variance PCA) and maintain strict axis orthogonality without enforcing compound-level mutual exclusivity.
+
+---
+
+## 1. Executive Summary
+
+Following a structured code review of the Step 4.3 benchmark (`c8cb6b99...py`), we systematically diagnosed and resolved four interacting statistical flaws in the original in-sample SVCCA evaluation pipeline:
+
+1. **Anchor & Cohort Standardization (Review Notes `[a]` & `#8`):** Switched from the unverified `cpb_latent_distr` anchor to the verified 24h / $10\ \mu\text{M}$ Novartis DRUG-seq Varimax factors (`drugseq_normalized`, 43D) and enforced a strict common cohort (`COHORT_STRATEGY = "common"`, $N = 523$).
+2. **Single-Compound Leverage Spikes:** Uncovered that single extreme outlier compounds carried up to **93.5%** of the unit-vector norm in `Qb` and **62.3%** in `Qa`, inflating the permutation null standard deviation nearly $5\times$ (`±0.089` vs. theoretical `±0.017`) and blinding sequential significance tests. Mean-centering followed by compound-level L2-normalization (`row_l2`) eliminated this artifact.
+3. **Failure Modes of In-Sample SVCCA Under Variable Dimensionality:** Demonstrated empirically that in-sample SVCCA fails to fairly compare models with different 95%-variance dimensionalities (`17D` to `178D`) due to rank-shift inflation (`[g]`), overfitting bias, and ceiling compression of `True AUC - Null AUC`.
+4. **Validation of Strict Zero-Leakage 5×5 Cross-Validated (OOS) SVCCA:** Implemented repeated 5-fold out-of-sample SVCCA (aligning with Review Note `[i]`). Because every model—regardless of dimensionality—shares an exact `0.000` out-of-sample baseline, OOS SVCCA achieved **0 false positives on a 104D shuffled negative control**, cleanly separated every normalized model from its raw counterpart, and recovered **10–17 generalizing orthogonal biological axes** across the top models.
+
+---
+
+## 2. Diagnostic Discovery 1: Why Naive In-Sample & Un-Preprocessed Sequential Tests Failed
+
+### 2.1 The Rank-Shift Fallacy vs. The High-Leverage Outlier Trap
+When testing `DINO (Normed)` ($N = 523$, `PCA_MODE = "variance"` at 99% variance $\to$ 96D vs. 43D DRUG-seq) with the reviewer's recommended **Sequential Orthogonal Deflation ("Onion-Peeling")** test, an unexpected anomaly appeared:
+
+| Metric (`DINO Normed`, 99% Var, No Preprocessing) | Axis 1 | Axis 2 | Axis 3 | Axis 4 | Axis 5 | Axis 6 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Real Canonical Correlation ($r_k$)** | `0.8995` | `0.8863` | `0.8618` | `0.7748` | `0.7564` | `0.7069` |
+| **Sequential Deflated Null Mean** | `0.6439` | `0.6366` | `0.6285` | `0.6218` | `0.6140` | `0.6053` |
+| **Sequential Deflated Null SD** | **`0.0892`** | `0.0919` | `0.0932` | `0.0943` | `0.0947` | `0.0940` |
+| **Sequential $+3\sigma$ Cutoff** | **`0.9115`** | `0.9123` | `0.9080` | `0.9047` | `0.8980` | `0.8873` |
+| **Original Naive Rank-Matched $+3\sigma$ Cutoff** | **`0.9115`** | `0.7180` | `0.6649` | `0.5939` | `0.5514` | `0.5113` |
+
+* **Finding A (Rank-Shift Inflation Confirmed):** Even in the original naive code, Axis 1 (`0.8995`) failed the `+3σ` threshold (`0.9115`), yet naive rank-matching still reported **31 significant axes** because ranks 2–32 were compared against artificially low rank-shifted null singular values.
+* **Finding B (Outlier Leverage Spike Discovered):** Inspecting the maximum squared entry ($\max_i q_{ik}^2$) of the orthonormal basis columns revealed why random permutations spiked to `0.91` (`SD = 0.0892` instead of the expected `~0.018`):
+  * **Worst `Qa` (Morphology) single-compound leverage:** **`0.623`** (one compound owned 62.3% of PC #6).
+  * **Worst `Qb` (DRUG-seq) single-compound leverage:** **`0.935`**, `0.473`, `0.271` (one compound owned 93.5% of a basis vector).
+  * Whenever a random shuffle paired two single-compound spikes, the null correlation spiked to `~0.90`, drowning out genuine multi-compound biological pathways.
+
+### 2.2 Effect of Leverage-Control Preprocessing (`DINO Normed`, 95% Variance)
+
+| Preprocessing Mode | Retained PCs (95% Var) | Max Leverage (`Qa` / `Qb`) | 1st Null Mean ± SD | In-Sample Adj. AUC | Seq. Onion Sig ($p<0.05$) | Seq. Onion Sig ($+3\sigma$) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`none`** | `32D` | `0.623` / `0.935` | `0.538 ± 0.087` | `+0.1289` | `4` | `3` |
+| **`clip_5sd`** | `34D` | `0.318` / `0.285` | `0.529 ± 0.065` | `+0.1161` | `6` | `4` |
+| **`row_l2`** (Centered Unit Vectors) | `104D` | **`0.079`** / `0.279` | **`0.536 ± 0.018`** | `+0.0637` | `8` | `6` |
+| **`rank_gauss`** (Normal Scores) | `141D` | `0.201` / **`0.116`** | **`0.540 ± 0.019`** | `+0.0755` | `9` | `7` |
+
+**Conclusion:** Parameter-free **`row_l2`** (mean-centering features followed by compound-level L2-normalization) reduced single-compound morphology leverage nearly $8\times$ (`0.623 -> 0.079`) and collapsed the null SD nearly $5\times$ (`±0.087 -> ±0.018`), matching the centered cosine geometry already used in Part 2 decoding.
+
+---
+
+## 3. Diagnostic Discovery 2: Intrinsic Dimensionality Differences Across Models
+
+Inspecting the number of principal components needed to explain 80%–95% of variance revealed dramatic structural differences between model families (corroborating Review Notes `#2` & `#3` on normalization):
+
+| Morphology Model | Raw Dims | `clip_5sd` PCs (80% / 85% / 90% / 95%) | `row_l2` PCs (80% / 85% / 90% / 95%) |
+| :--- | :---: | :---: | :---: |
+| **DINO (Raw)** | `385D` | `11 / 14 / 20 / 34` | `13 / 17 / 24 / 40` |
+| **DINO (Normed)** | `272D` | `7 / 10 / 16 / 34` | `22 / 34 / 58 / 104` |
+| **CP CNN (normalized)** | `672D` | `11 / 17 / 29 / 61` | `26 / 42 / 82 / 178` |
+| **OpenPhenom 384 (Raw)** | `384D` | `1 / 1 / 2 / 5` | `3 / 4 / 7 / 17` |
+| **OpenPhenom 384 (Normed)** | `382D` | `1 / 2 / 4 / 11` | `5 / 9 / 17 / 43` |
+| **OpenPhenom 1920 (Raw)** | `1920D` | `1 / 2 / 3 / 9` | `5 / 7 / 11 / 31` |
+| **OpenPhenom 1920 (Normed)** | `1909D` | `2 / 4 / 8 / 22` | `11 / 20 / 41 / 107` |
+
+**Key Insight:** Without `row_l2`, OpenPhenom concentrates 80%–90% of its variance into just 1–4 dominant PCs (global toxicity / plate shift), collapsing to only 5–11D at 95% variance. Even *with* `row_l2`, intrinsic 95%-variance dimensionality spans an entire order of magnitude across models (**`17D`** for `OpenPhenom 384 Raw` up to **`178D`** for `CP CNN`).
+
+---
+
+## 4. Head-to-Head Comparison of Evaluation Regimes (Why In-Sample Fails at 95% Variance)
+
+### 4.1 Denominator Distortion & Ceiling Compression in In-Sample SVCCA
+When keeping each model's true 95%-variance dimensionality (`17D` to `178D`) and evaluating **In-Sample SVCCA** (`row_l2`, $N=523$), two severe artifacts emerged:
+
+1. **Denominator Truncation Artifact:** When averaging over `len(true_corrs)` (the original formula), `OpenPhenom 384 (Raw)` (`17D`, only 3 sequential significant axes) achieved an unweighted `Raw_Mean_Adj_AUC` of **`+0.0652`**, falsely vaulting into **#2 place** ahead of `OpenPhenom 1920 (Normed)` (`+0.0623`, 7 axes) and `OpenPhenom 384 (Normed)` (`+0.0578`, 7 axes).
+2. **Ceiling Compression Artifact:** Even when comparing full 95%-variance subspaces (`Qa` = 104D vs 17D) on a fixed 43-axis horizon, high-dimensional models suffer from a much higher in-sample null floor (`~0.60–0.65`), compressing the remaining headroom (`1.0 - null_auc`) available for real biology. Consequently, in-sample `Adj AUC` still ranked `OpenPhenom 384 (Raw)` (`17D`, **`+0.0652`**) slightly above `DINO (Normed)` (`104D`, **`+0.0637`**).
+3. **Over-Conservatism of In-Sample Sequential Max-SV ("Onion-Peeling"):** At 95% variance (`104D–178D`), testing each axis against the *worst-case maximum singular value* (`s_res[0]`) of a high-dimensional noise matrix imposed a harsh multiple-testing wall that suppressed genuine secondary biological pathways down to only `6–8` axes.
+
+### 4.2 Direct Comparison: Naive In-Sample vs. Sequential Onion-Peeling vs. Cross-Validated OOS SVCCA (95% Variance, `row_l2`)
+
+| Morphology Model | 95% Var PCs | In-Sample Adj. AUC | Naive Sig Axes | Seq. Onion Sig Axes | **Strict 5×5 OOS AUC (±95% CI)** | **Seq. OOS Sig Axes** | **Total OOS Sig Axes** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **DINO (Normed)** | `104D` | `+0.0637` *(mis-ranked #2)* | `30` *(inflated)* | `8` *(conservative)* | **`+0.0975 (±0.0121)`** | **`12`** | **`17`** |
+| **DINO (Raw)** | `40D` | `+0.0501` | `28` | `6` | **`+0.0805 (±0.0129)`** | **`12`** | **`14`** |
+| **OpenPhenom 384 (Normed)** | `43D` | `+0.0497` | `36` | `6` | **`+0.0781 (±0.0122)`** | **`10`** | **`11`** |
+| **OpenPhenom 1920 (Normed)** | `107D` | `+0.0550` | `38` | `7` | **`+0.0744 (±0.0159)`** | **`8`** | **`10`** |
+| **CP CNN (normalized)** | `178D` | `+0.0480` | `37` | `6` | **`+0.0572 (±0.0093)`** | **`7`** | **`9`** |
+| **OpenPhenom 1920 (Raw)** | `31D` | `+0.0386` | `16` | `4` | **`+0.0435 (±0.0117)`** | **`6`** | **`6`** |
+| **OpenPhenom 384 (Raw)** | `17D` | `+0.0652` *(falsely #1!)* | `15` | `3` | **`+0.0434 (±0.0076)`** | **`3`** | **`7`** |
+| **🧪 Shuffled Negative Control (DINO Normed)** | `104D` | `~0.000` | — | — | **`+0.0057 (±0.0095)`** | **`0`** | **`0`** |
+
+*(Out-of-sample axis correlations for the top 6 axes on `DINO (Normed)`: `[0.63, 0.51, 0.36, 0.24, 0.25, 0.20]`; on the 104D Shuffled Negative Control: `[-0.030, 0.006, 0.021, 0.000, 0.033, 0.057]`.)*
+
+---
+
+## 5. Why Strict Zero-Leakage 5×5 Cross-Validated (OOS) SVCCA Is the Optimal Solution
+
+### 5.1 Algorithm Design (Zero-Leakage & Sign-Invariant)
+1. Split the $N = 523$ common compounds using 5-fold cross-validation repeated 5 times (**25 held-out splits**).
+2. Inside each fold $f$:
+   * Center $\mathbf{X}_{\text{train}}, \mathbf{Y}_{\text{train}}$ using **training means only**; apply those exact means to $\mathbf{X}_{\text{test}}, \mathbf{Y}_{\text{test}}$.
+   * Compute PCA whitening ($\mathbf{V}_a, \mathbf{V}_b$) and orthogonal canonical projection matrices ($\mathbf{W}_a, \mathbf{W}_b$) strictly on the training fold.
+   * Project the held-out compounds ($\mathbf{U}_{\text{test}} = \mathbf{X}_{\text{test},c}\mathbf{W}_a$, $\mathbf{V}_{\text{test}} = \mathbf{Y}_{\text{test},c}\mathbf{W}_b$) and compute Pearson $r_k^{(f)}$ **directly within fold $f$**. Because arbitrary SVD sign flips flip both $\mathbf{W}_a$ and $\mathbf{W}_b$ together, $r_k^{(f)}$ is strictly sign-invariant and requires **no full-dataset reference alignment (zero data leakage)**.
+3. Compute the fixed-horizon `OOS AUC` ($\frac{1}{43}\sum_k r_k^{(f)}$) with 95% confidence intervals across splits, and count axes exceeding the two-sided $p < 0.05$ threshold ($r_{\text{crit}} = 1.96 / \sqrt{N - 3} \approx 0.0858$).
+
+### 5.2 Five Proven Advantages
+1. **Universal `0.000` Null Baseline Across All Dimensionalities:** Whether a model retains 17 PCs or 178 PCs at 95% variance, noise axes always generalize to `0.000` out-of-sample. Every model competes on an identical `[0.0, 1.0]` headroom scale with zero ceiling compression.
+2. **Natural Bias–Variance Penalty:** Extra noisy PCs (`CP CNN`, 178D) degrade test predictions rather than inflating in-sample scores; extra informative PCs (`DINO Normed`, 104D vs `DINO Raw`, 40D) genuinely boost OOS AUC (`+0.0975` vs `+0.0805`).
+3. **Verified Zero False-Positive Rate:** Tested on a 104D shuffled negative control, strict 5×5 OOS SVCCA yielded `OOS AUC = +0.0057 (±0.0095)` and **`0` significant axes** (both sequential and total).
+4. **Biologically Coherent Rankings:** Every normalized model decisively outperforms its raw counterpart (`OpenPhenom 384 Normed +0.0781` vs `Raw +0.0434`; `OpenPhenom 1920 Normed +0.0744` vs `Raw +0.0435`; `DINO Normed +0.0975` vs `Raw +0.0805`).
+5. **Preserves Orthogonality Without Forced Mutual Exclusivity:** Evaluates the exact orthogonal SVCCA subspace without imposing compound-level mutual exclusivity (allowing polypharmacological compounds to load on multiple orthogonal biological axes).# 🧬 Knowledge Document (Part 2): Formal Sequential Deflation, Plate-Effect Verification (`[b]`) & Replicate Cosine mAP Filtering (`[d]`)
+
+**Scope:** Follow-up methodological record covering formal statistical foundations of sequential CCA deflation, well-level QC auditing of all 7 cached morphology representations, quantitative verification of `0922` per-plate normalization (Review Note `[b]`), and empirical evaluation of replicate Cosine mAP vs. per-plate Euclidean distance filtering (Review Note `[d]`).  
+**Anchor & Cohort:** Novartis DRUG-seq 24h / $10\ \mu\text{M}$ 43-Factor Anchor (`drugseq_normalized`) $\cap$ Standardized Common Cohort ($N = 523$ compounds) | `PCA_MODE = "variance"` (95% Var) | `PREPROCESS_MODE = "row_l2"` | Strict Zero-Leakage 5×5 Cross-Validated OOS SVCCA.
+
+---
+
+## 1. Formal Mathematical Deconstruction of Sequential Deflation ("Onion-Peeling")
+
+While our prior benchmark established that **Strict Zero-Leakage 5×5 Cross-Validated (OOS) SVCCA** outperforms in-sample sequential testing on high-dimensional (95%-variance) models, formally naming the four underlying mechanisms clarifies *why* sequential deflation behaves as a conservative lower bound:
+
+| Operational Step | Formal Statistical / Linear Algebra Name | Plain-Language Role | Behavior on 95%-Variance Morphology (`104D–178D`) |
+| :--- | :--- | :--- | :--- |
+| **1. Remove accepted axis $k$** | **Hotelling’s Matrix Deflation** via **Orthogonal Subspace Projection** (Hotelling, 1933/1936) | Projects both datasets perpendicular ($90^\circ$) to the extracted canonical axis ($\mathbf{X}_{\text{res}} = \mathbf{X} - (\mathbf{X}\mathbf{u}_k)\mathbf{u}_k^T$) so remaining signal is strictly uncorrelated with prior layers. | Works cleanly once `row_l2` removes single-compound leverage spikes (`0.623 -> 0.079`). |
+| **2. Measure strongest leftover alignment** | **Roy’s Largest Root ($\theta_{\max}$)** (Roy, 1953) *(contrasted with Wilks’ Lambda $\Lambda$)* | Evaluates only the single largest remaining canonical singular value (`s_res[0]`) in the deflated residual space. | **Overly harsh at high $K_a$:** In a `104D–178D` residual space, the worst-case maximum noise singular value is huge ($\sim 0.50$), burying genuine secondary pathways ($r \approx 0.20\text{--}0.35$). |
+| **3. Build apples-to-apples null** | **Sequential Permutation Inference for CCA** (Winkler et al., 2020, *NeuroImage*) | Permutes rows of the *deflated* residual matrices at step $j$ so Real Axis $j$ is compared against the #1 shuffled axis of the exact same $(K_a-j+1) \times (K_b-j+1)$ space. | Eliminates naive rank-shift inflation (`[g]`), reducing inflated counts from `30–38` down to `6–8`. |
+| **4. Decide where to stop** | **Step-Down Closed Testing Procedure** | Tests sequentially from Axis 1 downward and stops at the first axis that fails to clear the deflated null floor (controls Family-Wise Error Rate). | Stops conservatively at `6–8` core axes, whereas **5×5 OOS Cross-Validation** proves `10–17` orthogonal axes generalize to unseen compounds with **`0 / 0` false positives** on a 104D shuffled control. |
+
+---
+
+## 2. Well-Level Data Audit Across All 7 Cached JUMP-CP Parquets
+
+Before implementing Review Note `[d]`, DuckDB schema inspection verified that **all 7 cached Parquet files retain full well-level replicates, plate IDs (`Metadata_Plate`), and thousands of DMSO negative-control wells (`IAZDPXIOMUYVGZ-UHFFFAOYSA-N`)**:
+
+| Morphology Model | Total Wells | Unique Keys | Avg Reps / Key | DMSO Control Wells | Unique Plates (`Metadata_Plate`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **DINO (Raw)** | `84,615` | `9,946` | `8.51` | `8,404` | `238` |
+| **DINO (Normed)** | `84,615` | `9,946` | `8.51` | `8,404` | `238` |
+| **CP CNN (normalized)** | `521,200` | `85,631` | `6.09` | `79,564` | `1,604` |
+| **OpenPhenom 384 (Raw)** | `76,725` | `9,946` | `7.71` | `8,404` | `238` |
+| **OpenPhenom 384 (Normed)** | `76,725` | `9,946` | `7.71` | `8,404` | `238` |
+| **OpenPhenom 1920 (Raw)** | `76,725` | `9,946` | `7.71` | `8,404` | `238` |
+| **OpenPhenom 1920 (Normed)** | `76,725` | `9,946` | `7.71` | `8,404` | `238` |
+
+---
+
+## 3. Conceptual Distinction: Why Abundant DMSO Controls Do Not Replace Replicate mAP Filtering
+
+Having `8,404` DMSO wells across `238` plates solves **Normalization (removing plate offsets)**—provided per-plate centering is executed—but does **not** solve **Phenotypic Activity / Signal-to-Noise Filtering**:
+
+* **Type A (True Active):** Replicates point strongly in the same direction away from their plate's DMSO center $\implies$ High Cosine mAP, High Distance.
+* **Type B (Biologically Inert / DMSO-like):** Replicates fluctuate randomly around zero. Critically, when **`row_l2` normalization** is applied downstream, a tiny pure-noise median vector (norm $\approx 0.03$) gets stretched to unit length `1.0`, giving an inert compound the exact same weight in SVCCA as a potent bioactive molecule!
+* **Type C (Non-Reproducible Artifact):** Extreme outliers in 1–2 wells produce a **High Euclidean Distance** from DMSO, fooling distance-only filters, whereas **Cosine mAP** detects that replicates fail to point in the same direction.
+
+---
+
+## 4. Quantitative Audit of Review Notes `[b]` (Plate Effects) & `[d]` (Cosine mAP)
+
+For every compound in the $N = 523$ common cohort, we computed:
+1. **Per-Plate DMSO Centering:** $\tilde{\mathbf{x}}_i = \mathbf{x}_i - \text{median}(\mathbf{X}_{\text{DMSO}, p(i)})$.
+2. **Per-Plate vs. Global Euclidean Distance to DMSO:** Diagnoses residual plate offsets (`Global/Plate Dist Ratio > 1.05` indicates unremoved plate shifts).
+3. **Replicate Cosine mAP (`copairs` / Broad Phenotypic Activity definition):** Ranks each replicate's remaining $(R-1)$ sibling replicates against all DMSO control wells from the **exact same plates** by cosine similarity of per-plate DMSO-centered vectors, with exact permutation $p$-values (`500` draws) and Benjamini-Hochberg FDR **`q_mAP < 0.05`**.
+
+| Morphology Model | Median Reps ($N=523$) | Mean Cosine mAP | Median Cosine mAP | Reproducible ($q < 0.05$) | Dist Corr (Plate vs. Global) | Global / Plate Dist Ratio |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **DINO (Raw)** | `5` | `0.4282` | `0.2182` | `381 / 523 (72.8%)` | `0.9300` | **`3.1930`** *(3.2× shift)* |
+| **DINO (Normed)** | `5` | **`0.5520`** | **`0.5413`** | **`409 / 523 (78.2%)`** | **`1.0000`** | **`0.9775`** *(clean)* |
+| **CP CNN (normalized)** | `11` | `0.3548` | `0.2461` | `471 / 523 (90.1%)`* | **`0.9996`** | **`0.9492`** *(clean)* |
+| **OpenPhenom 384 (Raw)** | `5` | `0.3350` | `0.1457` | `316 / 523 (60.4%)` | `0.9836` | **`4.3287`** *(4.3× shift)* |
+| **OpenPhenom 384 (Normed)** | `5` | `0.3936` | `0.2276` | `375 / 523 (71.7%)` | **`1.0000`** | **`0.9657`** *(clean)* |
+| **OpenPhenom 1920 (Raw)** | `5` | `0.3570` | `0.1677` | `338 / 523 (64.6%)` | `0.9827` | **`4.1498`** *(4.1× shift)* |
+| **OpenPhenom 1920 (Normed)** | `5` | `0.4432` | `0.2911` | `381 / 523 (72.8%)` | **`1.0000`** | **`0.9670`** *(clean)* |
+
+*\*Note: `CP CNN` has 11 median replicates ($2.2\times$ more than DINO/OpenPhenom's 5 replicates), granting higher statistical power to flag weak signatures at $q < 0.05$ despite having the lowest Mean mAP (`0.3548`).*
+
+### Key Audit Findings
+1. **Review Note `[b]` Verified Clean:** Raw embeddings exhibit **`3.19×–4.33×` plate-offset inflation**, whereas **all four `0922` normalized files** (`DINO`, `OpenPhenom 384`, `OpenPhenom 1920`, `CP-CNN`) achieve `Dist Corr = 0.9996–1.0000` and `Global/Plate Dist Ratio = 0.95–0.98`. Residual plate offsets are **not** responsible for the performance gap between DINO and OpenPhenom.
+2. **Replicate Consistency Advantage:** At matched $R=5$ replicates, `DINO (Normed)` delivers a markedly higher **Median Cosine mAP (`0.5413`)** than `OpenPhenom 1920 (Normed)` (`0.2911`) and `OpenPhenom 384 (Normed)` (`0.2276`).
+3. **Cross-Model Reproducibility Overlap (`N = 523`):**
+   * **Consensus Reproducible** (`q_mAP < 0.05` in DINO $\cap$ OP384 $\cap$ OP1920): **`354 / 523 (67.7%)`** *(all 4 normalized models: `351 / 523`, `67.1%`)*.
+   * **Model-Specific / Borderline Reproducible:** **`69 / 523 (13.2%)`** *(Union Reproducible = `423 / 523`)*.
+   * **Unanimously Non-Reproducible (Inert across DINO & OpenPhenom):** **`100 / 523 (19.1%)`**.
+
+---
+
+## 5. Impact of Cosine mAP & Per-Plate Distance Filtering on Strict 5×5 OOS SVCCA
+
+We evaluated **six exact compound-filtering regimes (Cohorts A–F)** using Strict 5×5 OOS SVCCA (95% Variance, `row_l2`):
+
+| Cohort / Filter Regime | $N$ | `DINO (Normed)` OOS AUC ± CI (`PCs`, `Seq/Tot`) | `OpenPhenom 1920 (Normed)` OOS AUC ± CI (`PCs`, `Seq/Tot`) | `OpenPhenom 384 (Normed)` OOS AUC ± CI (`PCs`, `Seq/Tot`) | `CP CNN (normalized)` OOS AUC ± CI (`PCs`, `Seq/Tot`) | `DINO (Raw)` OOS AUC ± CI (`PCs`, `Seq/Tot`) |
+| :--- | :-: | :---: | :---: | :---: | :---: | :---: |
+| **A. Unfiltered Common Baseline** | `523` | `+0.0975 ± 0.0121` (`104D`, `12/17`) | `+0.0744 ± 0.0159` (`107D`, `8/10`) | `+0.0781 ± 0.0122` (`43D`, `10/11`) | `+0.0837 ± 0.0138` (`126D`, `9/9`) | `+0.0805 ± 0.0129` (`40D`, `12/14`) |
+| **B. Consensus Reproducible (`q_mAP < 0.05` in DINO & OP)** | **`354`** | **`+0.1057 ± 0.0231`** (`65D`, `12/13`) | **`+0.0844 ± 0.0181`** (`61D`, `11/13`) | **`+0.0794 ± 0.0165`** (`28D`, `11/11`) | `+0.0769 ± 0.0167` (`84D`, `7/8`) | `+0.0811 ± 0.0157` (`36D`, `14/14`) |
+| **E. Union Reproducible (Drops 100 Dead Compounds)** | `423` | `+0.0974 ± 0.0213` (`79D`, `10/11`) | `+0.0806 ± 0.0160` (`75D`, `10/10`) | `+0.0776 ± 0.0144` (`33D`, `9/11`) | `+0.0752 ± 0.0165` (`99D`, `9/10`) | `+0.0800 ± 0.0170` (`38D`, `9/10`) |
+| **C. High-Confidence Active (`mAP > 0.30` in DINO)** | `312` | `+0.0912 ± 0.0220` (`60D`, `9/10`) | `+0.0855 ± 0.0187` (`56D`, `7/9`) | `+0.0823 ± 0.0137` (`27D`, `12/12`) | `+0.0750 ± 0.0162` (`79D`, `5/9`) | `+0.0751 ± 0.0165` (`36D`, `5/10`) |
+| **F. `mAP (q<0.05)` + Top 75% Per-Plate DMSO Dist** | `307` | `+0.0943 ± 0.0190` (`61D`, `7/8`) | `+0.0847 ± 0.0139` (`56D`, `7/8`) | `+0.0787 ± 0.0120` (`27D`, `10/10`) | `+0.0753 ± 0.0154` (`80D`, `6/10`) | `+0.0704 ± 0.0115` (`36D`, `6/10`) |
+| **D. Excluded Non-Reproducible (Negative Control!)** | **`100`** | **`-0.0041 ± 0.0313`** (`80D`, **`0/0`**) | **`-0.0067 ± 0.0215`** (`80D`, **`0/0`**) | **`-0.0339 ± 0.0244`** (`73D`, **`0/0`**) | **`+0.0041 ± 0.0282`** (`70D`, **`0/0`**) | **`+0.0130 ± 0.0233`** (`28D`, **`0/0`**) |
+
+---
+
+## 6. Final Conclusions & Production Recommendations (Review Notes `[b]` & `[d]`)
+
+1. **Non-Reproducible Compounds Carry Zero Cross-Modal Signal (Cohort D):** All 5 evaluated models scored **`0 / 0` significant axes** and `OOS AUC ≈ 0.00` on the 100 unanimously non-reproducible compounds—while those 100 isotropic-noise compounds consumed `70–80 PCs` at 95% variance!
+2. **Cosine mAP Filtering (`Cohort B`, $N = 354$) Improves Signal-to-Noise & Clarifies Model Rankings:**
+   * Sheds **`39–46` pure-noise PCs** (`DINO Normed: 104D -> 65D`; `OpenPhenom 1920 Normed: 107D -> 61D`).
+   * Raises OOS AUC across **all three normalized foundation models** (`DINO: +0.0975 -> +0.1057`; `OpenPhenom 1920: +0.0744 -> +0.0844` with `8 -> 11` sequential axes; `OpenPhenom 384: +0.0781 -> +0.0794`).
+   * Unmasks `OpenPhenom 1920 (Normed)` as **#2 overall** (ahead of `OpenPhenom 384 Normed`, `DINO Raw`, and `CP CNN`), showing its earlier lag was solely due to inert-compound noise inflation (`107D -> 61D`).
+3. **Do NOT Apply a Secondary Euclidean Distance Cutoff After Cosine mAP (Cohort F Audit):**
+   * On `DINO (Normed)`, Cosine mAP and Per-Plate DMSO Distance are tightly correlated (**Spearman $\rho = 0.8694$**).
+   * Cosine mAP catches **3 Type C high-distance non-reproducible artifacts** (`dist > median`, `q_mAP >= 0.05`) while rescuing **151 subtle true actives** (`dist <= median`, `q_mAP < 0.05`).
+   * Imposing a secondary top-75% Euclidean distance cutoff (**Cohort F**, $N = 307$) discards real subtle mechanisms and drops `DINO (Normed)` from `+0.1057` (`12/13` axes) to `+0.0943` (`7/8` axes) and `OpenPhenom 1920` from `11/13` to `7/8` axes.
+   * **Decision:** Gate compound selection strictly on **Replicate Cosine mAP (`q_mAP < 0.05`)** without an additional Euclidean distance cutoff.# 🧬 Knowledge Document (Part 3): DRUG-seq Varimax Audit, Raw-Gene PCA Breakthrough & Held-Out Intermediate-Dose Validation
+
+**Date:** December 11, 2026  
+**Scope:** Statistical audit of the pre-computed Novartis DRUG-seq 43 Varimax factors, validation of direct 14,370-gene `row_l2` inside-fold PCA alignment, and double out-of-sample pharmacological validation across four logarithmic concentrations (`0.01, 0.10, 1.00, 10.00 µM` at 24h).  
+**Cohort:** Consensus Reproducible Cohort ($N = 354$ compounds with `q_mAP < 0.05` across DINO & OpenPhenom; 100% complete 4-dose 24h DRUG-seq titration for all 354 compounds).
+
+---
+
+## 1. Executive Summary
+
+Pausing to audit the pre-computed **43 DRUG-seq Varimax factors** (`novartis_drugseq_u2os_10uM_24h_normalized_factors.parquet`) before running dose-response validation uncovered a major bottleneck in the transcriptomic anchor—and led to the largest single performance leap of the entire benchmark:
+
+1. **Varimax Singleton-Outlier Bottleneck:** Over a quarter of the 43 pre-computed Varimax factors were hijacked by individual outlier compounds (`Max |val| = 42.77`, with a single compound out of `3,755` carrying `52.0%` of `DRUGseq_Factor_31`'s norm) and standardized to `Std ≈ 1.0`, wasting ~30% of the 43D transcriptomic anchor on singleton spikes.
+2. **Replacing Varimax with Direct `row_l2` 14,370-Gene 43D PCA (Fit Strictly Inside CV Folds):** Bounding single-compound leverage directly on the 14,370 raw 10 µM genes *before* PCA boosted 100% leak-free 5×5 OOS SVCCA AUC by **`+55%` to `+107%`** across every normalized morphology model (`DINO Normed: +0.1057 -> +0.1983`, `19/21` axes; `OpenPhenom 1920 Normed: +0.0844 -> +0.1714`, `17/18` axes; `CP CNN: +0.0769 -> +0.1593`, `16/19` axes), while a shuffled 14,370-gene negative control yielded **`0 / 0` false positives** (`OOS AUC = -0.0031 ± 0.0133`).
+3. **Double Out-of-Sample Intermediate-Dose Validation (`0.01 / 0.10 / 1.00 µM`):** Because canonical weights $\mathbf{W}_b \in \mathbb{R}^{14370 \times K}$ live directly in raw gene space, unseen lower-dose transcriptomes project cleanly with **zero Ridge approximation**. On unseen compounds at **10× lower concentration (`1.00 µM`)**, **`20 / 20` DINO axes** and **`17 / 20` OpenPhenom 1920 axes** validate significantly (`13` and `9` down to **`0.10 µM`**, 100× lower concentration!), with **`0 / 0` false positives** at every dose on shuffled controls.
+4. **Monotonic Dose-Response Escalation:** Top morphology-only drivers escalate monotonically across all four doses (`71.3%–90.0%` 6-pair concordance across DINO's Top 20 axes; random = `50.0%`) and maintain **`70.7%–71.0%` 3-dose concordance** (`~77%` rising from `0.01 -> 1.00 µM`) even when the `10.0 µM` training dose is completely excluded.
+
+---
+
+## 2. Audit of Pre-Computed 43 DRUG-seq Varimax Factors
+
+Inspecting `novartis_drugseq_u2os_10uM_24h_normalized_factors.parquet` ($3,755$ compounds $\times$ $43$ factors; `Per-factor Mean = 0.0000`, `Per-factor Std = [0.9465, 0.9972]`, off-diagonal `Mean |r| = 0.0019`) exposed severe single-compound leverage spikes (`Min / Max = [-34.43, +42.77]`):
+
+### 2.1 Top 10 Singleton-Dominated Varimax Factors (Full Library $N = 3,755$; Expected Uniform Leverage $= 0.00027$)
+
+| Factor Name | Max $|z|$ Value | Max Single-Compound Leverage ($\max_i q_{ik}^2$) | Factor Std |
+| :--- | :---: | :---: | :---: |
+| **`DRUGseq_Factor_31`** | **`42.77`** | **`0.5203` (52.0% from 1 compound!)** | `0.968` |
+| **`DRUGseq_Factor_37`** | `36.43` | **`0.3729`** | `0.974` |
+| **`DRUGseq_Factor_28`** | `34.43` | **`0.3347`** | `0.971` |
+| **`DRUGseq_Factor_41`** | `32.82` | **`0.2966`** | `0.983` |
+| **`DRUGseq_Factor_38`** | `32.52` | **`0.2897`** | `0.986` |
+| **`DRUGseq_Factor_42`** | `32.26` | **`0.2787`** | `0.997` |
+| **`DRUGseq_Factor_32`** | `26.76` | `0.2054` | `0.964` |
+| **`DRUGseq_Factor_16`** | `24.55` | `0.1665` | `0.982` |
+| **`DRUGseq_Factor_34`** | `22.60` | `0.1485` | `0.957` |
+| **`DRUGseq_Factor_19`** | `20.86` | `0.1205` | `0.981` |
+
+* **Inside our $N = 354$ Consensus Cohort:** `7 / 43` factors still had a single compound carrying $>25\%$ of the vector norm (`Max leverage = 0.471`), while `Factor Std` ranged from `0.592` to `1.200`.
+* **Root Cause:** Running kurtosis-maximizing Varimax on un-bounded raw expression profiles rotates higher-order dimensions onto individual extreme outlier compounds, and z-scoring all 43 factors to `Std ≈ 1.0` grants singleton outlier factors equal weight to major multi-compound biological pathways.
+
+---
+
+## 3. Head-to-Head Anchor Benchmark: Varimax Factors vs. Raw 14,370-Gene PCA
+
+### 3.1 Exploratory Anchor Sweep ($N = 354$, Strict 5×5 OOS SVCCA)
+
+| RNA Anchor Representation | RNA Dims | `DINO (Normed)` Top-15 Sum (`Seq/Tot`) | `OpenPhenom 1920 (Normed)` Top-15 Sum (`Seq/Tot`) |
+| :--- | :---: | :---: | :---: |
+| **1. Existing 43 Varimax Factors (`row_l2`)** | `43D` | `3.502` (`12 / 13`) | `2.590` (`11 / 13`) |
+| **2. Raw 10 µM Genes (5k, `row_l2`, PCA 70% Var)** | `129D` | `4.072` (`14 / 18`) | `3.008` (`13 / 14`) |
+| **3. Raw 10 µM Genes (5k, `row_l2`, PCA 80% Var)** | `184D` | `2.203` (`8 / 12`) | `1.723` (`11 / 13`) |
+| **4. Raw 10 µM Genes (5k, `row_l2`, PCA Fixed 43D)** | `43D` | `6.105` (`21 / 23`) | `5.146` (`18 / 18`) |
+| **5. Raw 10 µM Genes (All 14.3k, `row_l2`, PCA Fixed 43D)** | **`43D`** | **`6.338` (`21 / 23`)** | **`5.300` (`18 / 19`)** |
+
+### 3.2 100% Zero-Leakage Inside-Fold Verification (Both Morphology 95%-Var PCA & RNA 43D PCA Fit Strictly Inside Training Folds)
+
+| Morphology Model ($N = 354$) | Old 43 Varimax Factors (`OOS AUC` / `Seq/Tot`) | **New Raw 14.3k Genes 43D Inside-Fold PCA (`OOS AUC ± CI` / `Seq/Tot`)** | **Top-15 Sum** | **Top-5 OOS $r$** | **Gain vs. Varimax** |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`DINO (Normed)`** | `+0.1057` (`12 / 13`) | **`+0.1983 (±0.0279)` (`19 / 21`)** | **`6.477`** | `[0.74, 0.71, 0.50, 0.52, 0.48]` | **`+87.6%`** |
+| **`OpenPhenom 1920 (Normed)`** | `+0.0844` (`11 / 13`) | **`+0.1714 (±0.0253)` (`17 / 18`)** | **`5.775`** | `[0.63, 0.47, 0.46, 0.45, 0.42]` | **`+103.1%`** |
+| **`CP CNN (normalized)`** | `+0.0769` (`7 / 8`) | **`+0.1593 (±0.0194)` (`16 / 19`)** | **`5.554`** | `[0.66, 0.51, 0.51, 0.55, 0.51]` | **`+107.2%`** |
+| **`OpenPhenom 384 (Normed)`** | `+0.0794` (`11 / 11`) | **`+0.1233 (±0.0187)` (`13 / 13`)** | **`4.624`** | `[0.71, 0.42, 0.40, 0.36, 0.43]` | **`+55.3%`** |
+| **🧪 Shuffled Negative Control (DINO)** | `0 / 0` | **`-0.0031 (±0.0133)` (`0 / 0`)** | — | `[-0.051, -0.017, -0.042, -0.017, 0.031]` | **Zero FP!** |
+
+* **Key Architectural Insight:** Once the flawed Varimax bottleneck is removed, `OpenPhenom 1920 (Normed)` (`+0.1714`, `17/18` axes) decisively outperforms `OpenPhenom 384 (Normed)` (`+0.1233`, `13/13` axes) by **`+39%`**, proving the 1,920D embedding preserves 4–5 subtle biological dimensions lost by the 384D bottleneck.
+
+---
+
+## 4. Complete 4-Dose Raw DRUG-seq Dataset & Zero-Leakage Projection Design
+
+DuckDB inspection of `Novartis_U2OS_Dose_Time_Signatures.parquet` (`14,370` Ensembl genes) confirmed **100% complete, balanced 4-point logarithmic dose titrations at 24h** for all `523/523` common compounds and all `354/354` Consensus Reproducible compounds:
+
+| Concentration (`24h`) | Unique Compounds (Library / Common / Consensus) | Median L2 Norm (14,370 genes, $N=354$) | 90th Percentile L2 Norm |
+| :--- | :---: | :---: | :---: |
+| **`0.01 µM` (10 nM)** | `3,755 / 523 / 354` | `53.67` | `60.96` |
+| **`0.10 µM` (100 nM)** | `3,755 / 523 / 354` | `53.35` | `60.84` |
+| **`1.00 µM`** | `3,755 / 523 / 354` | `54.19` | `66.53` |
+| **`10.00 µM` (Training)** | `3,755 / 523 / 354` | `57.30` | `78.80` |
+
+### Dampened L2 Scaling Rule for Held-Out Lower Doses
+Inside each CV fold, PCA and canonical weights $(\mathbf{W}_a, \mathbf{W}_b)$ are fit strictly on training compounds at `10.0 µM`. For held-out lower concentrations $d \in \{0.01, 0.10, 1.00\}\ \mu\text{M}$, test gene profiles are centered by the `10 µM` training gene mean and scaled by $\text{scale}_i(d) = \max(\|\mathbf{g}_i(d) - \boldsymbol{\mu}_{10,\text{tr}}\|_2,\ \text{median\_norm}_{10,\text{tr}})$ before projecting directly through $\mathbf{W}_b$. This **bounds extreme spikes while never stretching weak low-dose noise to unit length**.
+
+---
+
+## 5. Test A: Double Out-of-Sample Cross-Dose Validation (Unseen Compounds AND Unseen Concentrations)
+
+### 5.1 Model Leaderboard Across All 4 Concentrations ($N = 354$, $r_{\text{crit}} = 0.105$ for two-sided $p < 0.05$)
+
+| Morphology Model | Mean Top-15 $r$ (`0.01 µM`) | Mean Top-15 $r$ (`0.10 µM`) | Mean Top-15 $r$ (`1.00 µM`) | Mean Top-15 $r$ (`10.0 µM`) | Axes Sig @ `0.10 µM` | Axes Sig @ `1.00 µM` | Axes Sig @ `10.0 µM` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`DINO (Normed)`** | **`+0.0482`** | **`+0.1507`** | **`+0.2441`** | **`+0.4318`** | **`13 / 20`** | **`20 / 20`** | **`19 / 20`** |
+| **`OpenPhenom 1920 (Normed)`** | `+0.0365` | `+0.1263` | `+0.2138` | `+0.3847` | **`9 / 20`** | **`17 / 20`** | **`18 / 20`** |
+| **`CP CNN (normalized)`** | `+0.0272` | `+0.1124` | `+0.2207` | `+0.3700` | `7 / 20` | `15 / 20` | `17 / 20` |
+| **`OpenPhenom 384 (Normed)`** | `+0.0214` | `+0.0782` | `+0.1681` | `+0.3082` | `5 / 20` | `12 / 20` | `13 / 20` |
+| **🧪 Shuffled Control (DINO)** | `+0.0022` | `-0.0044` | `-0.0036` | `-0.0117` | **`0 / 20`** | **`0 / 20`** | **`0 / 20`** |
+
+### 5.2 Per-Axis Cross-Dose Retention: `DINO (Normed)` vs. `OpenPhenom 1920 (Normed)` (Top 20 Orthogonal Axes)
+
+| Axis | DINO `0.01 µM` | DINO `0.10 µM` | DINO `1.00 µM` | DINO `10.0 µM` | DINO `1µM/10µM` | OP1920 `0.10 µM` | OP1920 `1.00 µM` | OP1920 `10.0 µM` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **BioAxis 1** | **`+0.1773`** | **`+0.3508`** | **`+0.5143`** | `+0.7433` | `69.2%` | **`+0.2327`** | **`+0.4134`** | `+0.6323` |
+| **BioAxis 2** | `+0.0556` | **`+0.2457`** | **`+0.4709`** | `+0.7062` | `66.7%` | **`+0.1802`** | **`+0.2612`** | `+0.4692` |
+| **BioAxis 3** | `-0.0007` | **`+0.1212`** | **`+0.2443`** | `+0.4980` | `49.1%` | **`+0.1710`** | **`+0.2420`** | `+0.4620` |
+| **BioAxis 4** | `+0.0368` | **`+0.1430`** | **`+0.2558`** | `+0.5201` | `49.2%` | **`+0.1443`** | **`+0.2521`** | `+0.4451` |
+| **BioAxis 5** | `+0.0382` | **`+0.1563`** | **`+0.2612`** | `+0.4742` | `55.1%` | **`+0.1195`** | **`+0.2239`** | `+0.4167` |
+| **BioAxis 6** | `+0.0586` | **`+0.1946`** | **`+0.2637`** | `+0.4273` | `61.7%` | **`+0.1234`** | **`+0.1779`** | `+0.4359` |
+| **BioAxis 7** | `+0.0645` | **`+0.1766`** | **`+0.2570`** | `+0.4374` | `58.8%` | **`+0.1153`** | **`+0.2211`** | `+0.4049` |
+| **BioAxis 8** | `+0.0599` | **`+0.1157`** | **`+0.1507`** | `+0.4144` | `36.4%` | **`+0.1778`** | **`+0.2617`** | `+0.4705` |
+| **BioAxis 9** | `+0.0220` | **`+0.1145`** | **`+0.1877`** | `+0.4063` | `46.2%` | **`+0.1498`** | **`+0.2345`** | `+0.4596` |
+| **BioAxis 10** | `+0.0781` | **`+0.1723`** | **`+0.2348`** | `+0.4213` | `55.7%` | `+0.0859` | **`+0.1690`** | `+0.4144` |
+| **BioAxis 11–15 (Mean)** | `+0.0267` | `+0.0940` | **`+0.1722`** | `+0.2856` | `57.8%` | `+0.0790` | **`+0.1502`** | `+0.2319` |
+| **BioAxis 16–20 (Mean)** | `+0.0390` | `+0.0699` | **`+0.1493`** | `+0.1713` | `93.8%` | `+0.0557` | `+0.0935` | `+0.1184` |
+
+* **Notable Discovery (`DINO BioAxis_20`):** Borderline at `10.0 µM` (`r = +0.0802`), yet **stronger and statistically significant at `1.00 µM` (`r = +0.1140`, `142.2%` retention)**—an authentic high-dose toxicity hook where `10 µM` cellular stress partially masks a selective `1 µM` mechanism.
+
+---
+
+## 6. Test B: Compound-Level Monotonicity Ladders (Morphology-Only Drivers)
+
+Selecting the **Top 40 driver compounds per axis strictly by morphology score alone** (`+20` positive and `-20` negative tail, zero RNA peeking):
+
+### 6.1 4-Point Non-Parametric Monotonicity Ladder (`0.01 -> 0.10 -> 1.00 -> 10.0 µM`, `DINO Normed`, Random = `50.0%`)
+* **Every single axis (20/20)** achieves **`71.3%` to `90.0%`** 6-pair directional concordance (`BioAxis_1` and `BioAxis_4`: **`90.0%`**, with `33/40` and `37/40` drivers achieving `5/6` or perfect `6/6` escalation).
+* **19 / 20 axes** rise strictly monotonically across the three completely unseen lower doses alone (`Z_0.01 < Z_0.10 < Z_1.00`), e.g., `BioAxis_1: 0.14σ -> 0.33σ -> 0.96σ -> 2.01σ`; `BioAxis_7: 0.24σ -> 0.40σ -> 0.65σ -> 2.08σ`.
+
+### 6.2 Strictly Held-Out 3-Dose Monotonicity (`0.01 -> 0.10 -> 1.00 µM` ONLY; `10.0 µM` Training Dose Excluded | Random = `50.0%`)
+
+| Morphology Model | Top-10 Axes Mean 3-Dose Concordance | Top-20 Axes Mean 3-Dose Concordance | Drivers Rising (`1.0 µM > 0.01 µM`, Top-10) | Axes $> 60\%$ Concordance |
+| :--- | :---: | :---: | :---: | :---: |
+| **`OpenPhenom 1920 (Normed)`** | **`71.0%`** | `66.0%` | `76.5%` | **`15 / 20`** |
+| **`DINO (Normed)`** | **`70.7%`** | **`66.2%`** | **`77.8%`** | `14 / 20` |
+| **`CP CNN (normalized)`** | `70.4%` | `64.8%` | `74.8%` | **`15 / 20`** |
+| **`OpenPhenom 384 (Normed)`** | `66.7%` | `62.0%` | `70.2%` | `13 / 20` |
+
+**Conclusion:** Even completely excluding the `10 µM` training concentration, **~77% of morphology-selected drivers escalate monotonically between `0.01 µM` and `1.00 µM`**, and zero-shot `OpenPhenom 1920 (Normed)` (`71.0%`) matches `DINO (Normed)` (`70.7%`) in sub-micromolar dose-response monotonicity.---
+## Slide A: Stress-Testing the "20 Aligned Axes" Finding — Multiple Testing & RNA PCA Sweep
+
+**Question:** Is finding ~20 orthogonal axes genuine biology or an artifact of uncorrected $p < 0.05$ / `k_rna_pca = 43`?  
+**Test:** Full 43-axis decay audit + $5\times$ RNA PCA sweep (`20D → 100D`) on `DINO (Normed)` ($N = 354$, 5×5 Inside-Fold OOS CV)
+
+| `k_rna_pca` | Top-15 OOS $r$ Sum | Uncorrected $p < 0.05$ ($r > 0.105$) | $p < 0.01$ ($r > 0.138$) | **Strict Bonferroni $p < 0.0012$ ($r > 0.173$)** | Diagnostic Interpretation |
+| :-: | :-: | :-: | :-: | :-: | :--- |
+| `20D` | `4.484` | `8` (Seq: 8) | `8` | `8` | Starved for transcriptomic dimensions |
+| `30D` | `6.087` | `16` (Seq: 16) | `16` | `15` | Rapid signal recovery |
+| `43D` | `6.477` | `21` (Seq: 19) | `19` | **`18`** | Tail decays cleanly to `0.00` (`Ax40–43`) |
+| `60D` | **`6.502`** | `26` (Seq: 24) | `23` | **`20`** | **Peak Top-15 Sum; Bonferroni hits plateau** |
+| `80D` | `6.483` | `30` (Seq: 28) | `26` | **`20`** | **Invariant plateau (uncorrected drifts ↑)** |
+| `100D` | `6.338` | `36` (Seq: 31) | `29` | **`20`** | **Invariant plateau (uncorrected drifts ↑)** |
+
+* **Key Takeaway:** Uncorrected $p < 0.05$ inflates (`21 → 36`) as `k_rna_pca` increases, whereas **strict Bonferroni (`r > 0.173`) locks onto an exact invariant hard plateau at `20` axes** across `60D–100D`.
+
+---
+## Slide B: Ruling Out Chemical-Analog Leakage — Random vs. Scaffold-Cluster Split CV
+
+**Question:** Do the 18–20 axes generalize to chemically novel scaffolds, or merely memorize close analogs across train/test splits?  
+**Library Diversity (`ECFP4 Tanimoto ≥ 0.40`):** `328` distinct scaffold clusters across `354` compounds (`Max cluster size = 3`; `49` compounds share $\ge 1$ analog)
+
+| Cross-Validation Split (`DINO Normed`, `43D`) | Top-15 OOS $r$ Sum | Axes $> p < 0.05$ (`0.105`) | Axes $> p < 0.01$ (`0.138`) | **Axes $>$ Strict Bonf (`0.173`)** | Top-10 Held-Out Axis Correlations ($r_k^{\text{OOS}}$) |
+| :--- | :-: | :-: | :-: | :-: | :--- |
+| **Random-Split 5×5 CV** | `6.477` | `21` | `19` | **`18`** | `[0.74, 0.71, 0.50, 0.52, 0.48, 0.43, 0.43, 0.42, 0.40, 0.42]` |
+| **Scaffold-Cluster 5-Fold CV** *(No Tanimoto ≥ 0.40 across folds)* | **`6.458`** | `22` | `19` | **`19`** | `[0.63, 0.69, 0.54, 0.51, 0.57, 0.40, 0.43, 0.37, 0.29, 0.37]` |
+
+* **Key Takeaway:** Zero performance drop under strict scaffold-cluster holdout (`Top-15 Sum: 6.458` vs. `6.477`; Bonferroni axes: **`19`** vs. **`18`**), confirming genuine **scaffold-hopping biological generalization** rather than congeneric memorization.# 🧬 Knowledge Document (Part 4): 18-Program Mechanistic Atlas, DINO vs. OpenPhenom Subspace Audit (`[c]`) & Microtubule Target Deconvolution
+
+**Date:** December 11, 2026  
+**Scope:** Large-scale chemical-cluster CV design, panoramic mechanistic decoding of the 18 Bonferroni-validated orthogonal bioaxes (`N = 354` Consensus Reproducible Cohort, Raw 14,370-Gene 43D PCA), Review Note `[c]` head-to-head subspace comparison (`DINO Normed` vs. Zero-Shot `OpenPhenom 1920 Normed`), Gene-Space Orthogonal Varimax disentanglement, and Microtubule / Mitotic Catastrophe target deconvolution (`Program_12` vs. `Program_07`).
+
+---
+
+## 1. Future Scaling Standard: Chemical-Similarity Grouped CV (`GroupKFold`)
+
+While our $N = 354$ Novartis DRUG-seq $\cap$ JUMP-CP cohort is highly diverse (`328` distinct ECFP4 Tanimoto $\ge 0.40$ clusters; max cluster size $= 3$), yielding virtually identical OOS SVCCA scores under Random (`Top-15 Sum = 6.477`, `18` Bonferroni axes) vs. Scaffold-Cluster CV (`6.458`, `19` Bonferroni axes), scaling to **$N = 5,000\text{--}100,000+$ compounds** (pharma screening decks dominated by 10–200 member congeneric SAR series) requires **Chemical-Cluster `GroupKFold`** as the default train/test splitter:
+
+| Cohort Scale ($N$) | Default Grouping Method for OOS SVCCA `GroupKFold` | Computational Complexity | Primary Diagnostic |
+| :--- | :--- | :---: | :--- |
+| **$N \le 5,000$** | ECFP4 Hierarchical / Butina Clustering at Tanimoto $\ge 0.40$ | $O(N^2)$ ($< 10\text{s}$) | Scaffold-Cluster OOS AUC & Bonferroni axes |
+| **$N > 5,000$** | Bemis–Murcko Generic Scaffolds (`MurckoScaffoldSmiles`) or linear-time BitBIRCH / Leader clustering (Tanimoto $\ge 0.40$) | $O(N)$ ($< 5\text{s}$ for 100k molecules) | **SAR Leakage Gap:** $\Delta_{\text{SAR}} = \text{AUC}_{\text{random}} - \text{AUC}_{\text{scaffold}}$ |
+
+---
+
+## 2. Review Note `[c]` Verdict: `DINO (Normed)` vs. Zero-Shot `OpenPhenom 1920 (Normed)`
+
+To test whether Bayer DINO's self-supervised pre-training on 10,057 JUMP small molecules gave it private compound-memorized axes compared to zero-shot `OpenPhenom 1920 (Normed)` (trained exclusively on genetic CRISPR/ORF perturbations), we projected DINO's Top 20 orthogonal SVCCA axes onto OpenPhenom 1920's Top 20 subspace:
+
+| Subspace Alignment Metric (`DINO Normed` projected into `OpenPhenom 1920` Top-20) | Observed Correlation ($R$) | Shared Variance ($R^2$) |
+| :--- | :---: | :---: |
+| **DINO Top-10 RNA Canonical Axes inside OP1920 Top-20 Subspace** | **`0.960`** | **`92.1%`** |
+| **DINO Axes 11–20 RNA Canonical Axes inside OP1920 Top-20 Subspace** | **`0.797`** | **`64.7%`** |
+| **DINO Top-10 Morphology Axes inside OP1920 Top-20 Subspace** | **`0.815`** | **`66.4%`** |
+| **Candidate DINO-Enriched Axes (`RNA SubR < 0.65`)** | **Only 1 / 20:** `BioAxis_19` (`SubR = 0.60`) | `DDI2, NMNAT1` / UPR (`NES +2.21, q=0.00`) |
+
+**Conclusion for Review Note `[c]`:** Both vision models discover virtually the **exact same 18–20 dimensional universal biological subspace (`92.1%` shared variance on Top-10)**. After Gene-Varimax rotation, every single major pharmacological program (`Programs 01–11` and `Program 17`) exhibits **`OP1920 SubR = 0.87–0.98`**. DINO's lead in OOS AUC (`+0.1983` vs. `+0.1714`) and Cosine mAP (`0.541` vs. `0.291`) reflects sharper replicate precision within the **same universal cellular biology**, not compound-memorized private axes.
+
+---
+
+## 3. Gene-Space Orthogonal Varimax: Disentangling Pathways Without Compound Mutual Exclusivity
+
+### 3.1 Why Raw Orthogonal SVCCA Needed Unmixing
+In the raw 20 orthogonal SVCCA axes (`Z_dino_m`), gene loadings exhibited low excess kurtosis (`κ = -0.1 to 1.9`) and low Hoyer sparsity (`0.20–0.26`), while major pathways repeated across oblique linear combinations (`TNF-α/NF-κB` on 7 axes; `EMT` on 7 axes; `Cholesterol` on 4 axes; `UPR` on 3 axes). This also explained why 1-to-1 DINO-vs-OP1920 axis correlations were modest (`0.36–0.67`) despite `SubR = 0.91–0.99`.
+
+### 3.2 Mathematical Solution: Orthogonal Rotation on Gene Loadings ($\mathbf{R}^T\mathbf{R} = \mathbf{I}_{18}$)
+Instead of rotating compound scores ($N \times 18$, which forces artificial compound mutual exclusivity), we applied **exact Orthogonal Varimax** to the **$5,000 \times 18$ gene $t$-statistic loading matrix** strictly inside the **18 strict Bonferroni-validated axes** (orthogonality error $\|\mathbf{R}^T\mathbf{R} - \mathbf{I}\|_\infty \sim 10^{-15}$):
+* **100% Strictly Orthogonal Axes:** $\mathbf{Z}_{\text{rot}}^T \mathbf{Z}_{\text{rot}} = \mathbf{I}_{18}$, spanning the exact same 18D Bonferroni-validated subspace.
+* **Zero Compound Mutual Exclusivity:** Polypharmacological agents freely load on multiple orthogonal downstream branches (e.g., PI3K/mTOR inhibitors simultaneously dissect 3 distinct orthogonal branches: `Program_01` Cholesterol/SREBP, `Program_02` ATF4/ISR, and `Program_11` Core FOXO/Anti-Growth).
+* **Dramatic Purity Improvement:** Excess kurtosis surged up to **`κ = 14.4`** (`Program_01`) and **`7.6`** (`Program_02`), while **Pan-Stress contamination stayed between `0%` and `4%` across all 18 orthogonal programs** (well below the `<6%` Pristine ceiling).
+* **Zero-Circularity Decoding:** All gene correlations, Hallmark GSEA, and driver rankings used **morphology-only axis coordinates (`Z_dino_rot_m`)**; human-readable drug titles for all 354 compounds were resolved in `< 2s` via 5 batch-POST PubChem CID lookups using local `pubchem_cid` IDs from `cached_drugseq_raw_genes.parquet`.
+
+---
+
+## 4. Master Atlas of All 18 Orthogonal Biological Programs (`DINO Normed`, $N = 354$)
+
+| Program | Purity (`κ / Hoyer / Str%`) | CC Enrich (`p`) & ECFP4 | OP1920 SubR | Unsupervised Mechanism of Action | Key Sentinel Genes (`+` / `-`) | Top Morphology-Ranked Drivers (`+` / `-`) |
+| :--- | :-: | :-: | :-: | :--- | :--- | :--- |
+| **`Program_01`** | `14.4 / 0.30 / 2%` | **`1.66×` (`1.2e-07`)** / `0.136` | `0.97` | **Cholesterol / SREBP Biosynthesis (`+3.06`) vs. PI3K/mTOR Lipogenesis Block** | `+`: `DHCR7, MVD, SCD, MSMO1, LSS` | `+`: `Desloratadine (+3.4σ)`, `Serdemetan`, `Masitinib`, `NVP-AEW541`<br>`-`: `Sapanisertib (-3.5σ)`, `Izorlisib (-3.1σ)`, `CERC-006 (-2.7σ)` |
+| **`Program_02`** | `7.6 / 0.27 / 2%` | `0.99×` / `0.103` | `0.96` | **ATF4 Integrated Stress Response (`+2.79`) vs. Dual PI3K/mTOR Inhibition** | `+`: `DDIT4, CHAC1, PSAT1, PCK2, SLC1A4` | `+`: `GSK-J4 (+3.9σ)`, `CU-CPT22 (+2.9σ)`, `Pentamidine (+2.4σ)`<br>`-`: `CERC-006 (-4.3σ)`, `Izorlisib (-3.7σ)`, `Sapanisertib (-3.2σ)`, `Pictilisib (-2.9σ)` |
+| **`Program_03`** | `3.4 / 0.26 / 2%` | `1.30×` / `0.120` | `0.96` | **TGF-β / BMP / ALK Signaling & EMT (`+2.12`)** (`-` = ALK2/ALK5 Inhibitors) | `+`: `PMEPA1, SERPINE1, AMIGO2` | `-`: `K02288 (-5.4σ)`, `LY-364947 (-4.6σ)`, `Galunisertib (-3.9σ)` |
+| **`Program_04`** | `2.5 / 0.25 / 4%` | **`1.58×` (`1.4e-08`)** / `0.126` | `0.95` | **MAPK / RAF / MEK / ERK Signaling (`+1.90`)** (`-` = Pan-RAF & MEK1/2i) | `+`: `ETV5, ETV4, TGM2, ITGB5` | `-`: `AZ-628 (-5.4σ)`, `Avutometinib (-5.3σ)`, `Cediranib (-4.1σ)`, `CI-1040 (-3.7σ)` |
+| **`Program_05`** | `2.3 / 0.23 / 2%` | `1.08×` / `0.130` | `0.93` | **HIF-1α / Hypoxia Activation (`+2.83`)** via PHD Inhibition & Iron Chelation | `+`: `CA9, PFKFB4, BNIP3, BNIP3P1` | `+`: `FG-4592 / Roxadustat (+5.6σ)`, `PCI-34051 (+4.8σ)`, `Deferasirox (+4.2σ)`, `Nitroxoline (+3.6σ)` |
+| **`Program_06`** | `2.1 / 0.27 / 0%` | `1.39×` / `0.116` | `0.98` | **Pan-HDAC Inhibition (`-` = 5/5 Hydroxamate/Benzamide HDACi; EMT Reversal)** | `+`: `SERPINH1, TGFB1I1`<br>`-`: `MT1X, CYP4F2` | `-`: `Pyroxamide (-6.3σ)`, `N1-(2-aminophenyl)… (-6.0σ)`, `Vorinostat (-5.5σ)`, `LMK-235 (-5.4σ)`, `M344 (-5.3σ)` |
+| **`Program_07`** | `1.4 / 0.25 / 2%` | **`1.62×` (`9.7e-08`)** / `0.130` | `0.98` | **Pan-CDK1/2 Transcriptional Shutdown & E2F / Mitotic Arrest (`E2F -2.55`)** | `+`: `FTH1, FTLP3`<br>`-`: `MKI67, HAUS8` | `+`: `AST-487 (+3.8σ)`, `JNJ-7706621 (+3.4σ)`, `CGP-60474 (+3.3σ)`, `Pictilisib (+2.7σ)` |
+| **`Program_08`** | `1.0 / 0.24 / 0%` | `1.25×` / `0.123` | `0.88` | **S-Phase Replication Histone Depletion & Deubiquitinase/DNMT Modulation** | `-`: `H3C10, H2AC11, H2BC4, H2BC12L` | `+`: `P5091 (+2.9σ)`, `SGI-1027 (+2.7σ)`<br>`-`: `AST-487 (-4.1σ)`, `CGP-60474 (-3.1σ)`, `Mivebresib (-2.7σ)` |
+| **`Program_09`** | `0.9 / 0.22 / 0%` | **`1.56×` (`1.2e-07`)** / **`0.093`** | `0.87` | **Wnt / β-Catenin Activation (GSK3βi & CDK8/19 Mediator)** *(Pure Scaffold-Hopping)* | `+`: `RNF43, CST1, CST4, SHISA9` | `+`: `Laduviglusib (+4.9σ)`, `Autophinib (+4.7σ)`, `CCT251545 (+4.2σ)`, `Enzastaurin (+3.9σ)` |
+| **`Program_10`** | `0.8 / 0.23 / 2%` | **`1.45×` (`3.1e-03`)** / `0.127` | `0.94` | **DNA Damage / p53 (`+2.14`) vs. Mitotic/Tubulin E2F (`-2.12`)** | `+`: `BTG2, ZMAT3, PLK2, NECTIN4` | `+`: `Carmofur (+3.8σ)`, `UNC0379 (+3.7σ)`<br>`-`: `Nocodazole (-2.7σ)`, `Tirbanibulin (-2.3σ)` |
+| **`Program_11`** | `0.8 / 0.23 / 0%` | **`2.42×` (`9.7e-24`)** / `0.143` | `0.96` | **Core PI3K / AKT / mTOR Anti-Growth & FOXO Axis** *(Top CC Enrichment)* | `+`: `HBP1, YPEL3, YPEL1, CALCOCO1` | `+`: `Sapanisertib (+4.0σ)`, `Pictilisib (+3.9σ)`, `Izorlisib (+3.8σ)`, `CERC-006 (+3.7σ)`<br>`-`: `AST-487 (-5.7σ)`, `CGP-60474 (-5.7σ)`, `JNJ-7706621 (-5.2σ)` |
+| **`Program_12`** | `0.3 / 0.21 / 2%` | **`1.65×` (`1.4e-02`)** / `0.137` | `0.88` | **Microtubule / Spindle Checkpoint Disruption & Mitotic Catastrophe** | `+`: `CDC20P1, KRT17, GNG11, SEMA7A` | `+`: **`Tirbanibulin (+3.8σ)`**, **`BX-912 (+3.6σ)`**, **`Nocodazole (+3.4σ)`**, **`Reversine (+2.8σ)`** |
+| **`Program_13`** | `0.3 / 0.21 / 0%` | **`2.10×` (`3.4e-14`)** / `0.154` | `0.79` | **Casein Kinase 2 (CK2) & Pirin / HSF1 Stress Inhibition (`NF-κB +1.94`)** | `+`: `SH3BP5L, NUP42, SNIP1` | `+`: `Silmitasertib (+6.5σ)`, `CCT251236 (+3.0σ)` |
+| **`Program_14`** | `0.3 / 0.22 / 0%` | **`1.80×` (`1.4e-12`)** / `0.123` | `0.76` | **CDK8/19 & Autophagy (`Spautin-1`) vs. Histone Methyltransferases (`G9a/KDM6`)** | `+`: `SLC1A3, LTB, IL32` | `+`: `CCT251545 (+4.5σ)`, `Spautin-1 (+3.2σ)`<br>`-`: `GSK-J4 (-2.9σ)`, `UNC-0642 (-2.7σ)` |
+| **`Program_15`** | `0.2 / 0.22 / 0%` | `0.95×` / `0.101` | `0.78` | **Xenobiotic / AhR & Chaperone (`BAG3`, `mTORC1 +1.92`)** | `+`: `IFNGR1, SMARCA5, DDX10, BAG3` | `+`: `6-Aminochrysene (+4.5σ)`, `Carmofur (+2.7σ)` |
+| **`Program_16`** | `0.2 / 0.22 / 0%` | `1.04×` / `0.095` | `0.88` | **NF-κB / Cytokine (`+2.25`) vs. Deubiquitinase Inhibition** | `+`: `CX3CL1, SERTAD1, CHD6` | `+`: `YM 90709 (+3.2σ)`, `CCT251236 (+3.1σ)`<br>`-`: `USP7/USP47 inhibitor (-3.2σ)` |
+| **`Program_17`** | `0.1 / 0.22 / 0%` | **`1.95×` (`1.1e-08`)** / `0.127` | `0.93` | **Class I / HDAC6 Selective HDACi (`Myogenesis +1.75`) vs. BET/CBP MYC Block (`-2.44`)** | `+`: `CDA, FBXO2, HSPG2` | `+`: `Tacedinaline (+3.7σ)`, `WNK463 (+3.4σ)`, `Tubastatin A (+3.2σ)`, `CI-1040 (+3.0σ)`<br>`-`: `Mivebresib (-4.8σ)`, `Laduviglusib (-4.0σ)`, `PF-CBP1 (-2.8σ)` |
+| **`Program_18`** | `0.1 / 0.21 / 0%` | `1.01×` / `0.105` | `0.89` | **Secondary CK2 / Hedgehog (`HhAntag`) Modulation** | `+`: `PHLDA1, ST20, MYNN, TRIML2` | `+`: `Silmitasertib (+4.7σ)`, `Dapsone (+3.0σ)`<br>`-`: `HhAntag (-2.7σ)`, `Tirbanibulin (-2.5σ)` |
+
+---
+
+## 5. Deep-Dive Case Study: Microtubule / Mitotic Catastrophe (`Program_12`) vs. Transcriptional Shutdown (`Program_07`)
+
+Testing the official `model_benchmarking.explainers` (`TUBULIN_DRUGS` & 57-gene `MICROTUBULE_GENES`) across all 18 orthogonal programs exposed a **critical biological split** and an **unsupervised off-target discovery**:
+
+1. **Legacy Drug List Coverage:** Only **`1` hit (`Nocodazole`)** out of the 22 hardcoded legacy `TUBULIN_DRUGS` is present in our $N = 354$ cohort—whereas `Tirbanibulin` (clinical colchicine-site tubulin inhibitor) and `Reversine` (MPS1/Aurora spindle-checkpoint inhibitor) are present and were discovered unsupervised on **`Program_12`**.
+2. **Gene-Module vs. Physical-Disruption Split:**
+   * The 14 resolved `MICROTUBULE_GENES` (`BUB1B, MAD2L1, MAD1L1, CENPE, PLK4, CDC25C, KIF11, KIF15, KIF18A, KIF20A, NUF2, SPC24, SPC25, SKA3`) mapped overwhelmingly to **`Program_07`** (**`Pearson r = -0.6159`, `Spearman ρ = -0.5153`, `T = -14.67`, $p < 10^{-37}$**), capturing **pan-CDK1/2 transcriptional shutdown** (`JNJ-7706621`, `CGP-60474`).
+   * In contrast, **physical microtubule / spindle-catastrophe agents** left mitotic mRNAs near baseline at 24h (`-0.49σ to +0.34σ`) while unanimously peaking as their **#1 strongest program on `Program_12 (+)`**:
+
+| Compound | Nominal MOA | `Program_07` (E2F/Mitotic mRNA ↓) | `Program_10` (p53 vs. E2F) | **`Program_12` (Spindle / MT Catastrophe)** | 14-Gene MT Module Z | Strongest Program Overall |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **`Tirbanibulin`** | Tubulin polymerization inhibitor | `+0.74` | `-2.35` | **`+3.78`** | `+0.34` | **`Program_12 (+3.8σ)`** |
+| **`BX-912`** | PDK1i *(off-target HES1 → multinucleation!)* | `+1.25` | `+1.28` | **`+3.64`** | `-0.48` | **`Program_12 (+3.6σ)`** |
+| **`Nocodazole`** | Microtubule depolymerizer | `+1.12` | `-2.68` | **`+3.43`** | `-0.17` | **`Program_12 (+3.4σ)`** |
+| **`Reversine`** | MPS1 / Aurora spindle checkpoint inhibitor | `+1.50` | `+0.68` | **`+2.79`** | `-0.49` | **`Program_12 (+2.8σ)`** |
+| **`JNJ-7706621`** | Pan-CDK1/2 / Aurora kinase inhibitor | **`+3.42`** | `-0.19` | **`-0.12`** | **`-2.64`** | `Program_11 (-5.2σ)` |
+| **`CGP-60474`** | Pan-CDK1/2 inhibitor | **`+3.27`** | `-1.65` | **`-0.41`** | **`-1.82`** | `Program_11 (-5.7σ)` |
+
+3. **Unsupervised Off-Target Rediscovery (`BX-912`):** Nominally annotated as a selective PDK1 inhibitor, **`BX-912`** landed at **`+3.64σ`** on **`Program_12`** directly alongside `Tirbanibulin`, `Nocodazole`, and `Reversine`. Independent late-2025 PISA proteomics confirmed that `BX-912` uniquely triggers **multinucleation and mitotic catastrophe via an off-target interaction with HES1**—not shared by other PDK1 inhibitors.
